@@ -28,20 +28,22 @@ configuration: add the SLF4J binding of your choice to see its logs.
 
 ## Installation
 
-Build and install the library into your local Maven repository:
+The library is published on Maven Central.
 
-```bash
-mvn clean install
-```
-
-Then add it to your project:
+Maven:
 
 ```xml
 <dependency>
-    <groupId>com.java.vidigal.code</groupId>
+    <groupId>io.github.vidigal-code</groupId>
     <artifactId>libretranslate-java</artifactId>
-    <version>2.0.0</version>
+    <version>2.0.1</version>
 </dependency>
+```
+
+Gradle:
+
+```kotlin
+implementation("io.github.vidigal-code:libretranslate-java:2.0.1")
 ```
 
 ## Usage
@@ -198,11 +200,19 @@ To analyse the project with SonarQube:
 mvn verify sonar:sonar -Dsonar.host.url=http://localhost:9000 -Dsonar.token=$SONAR_TOKEN
 ```
 
+To build the signed bundle for Maven Central (requires a GPG key and Central Portal credentials in
+`~/.m2/settings.xml` under the server id `central`):
+
+```bash
+mvn -Prelease clean deploy
+```
+
 `LibreTranslateExample` (under `src/test`) is a runnable tour of the library against a real instance
 configured through `LIBRETRANSLATE_API_URL`.
 
 ## Migrating from 1.0
 
+- The Maven coordinates are now `io.github.vidigal-code:libretranslate-java`. The Java packages are unchanged.
 - The API key is now sent to the API and is optional.
 - `Translation`, `TranslationRequest` and `TranslationResponse` are records: use `text()`,
   `translations()`, `texts()` instead of `getText()`, `getTranslations()`, `getTextSegments()`.
