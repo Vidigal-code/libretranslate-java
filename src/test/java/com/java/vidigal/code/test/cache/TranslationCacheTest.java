@@ -1,230 +1,252 @@
 package com.java.vidigal.code.test.cache;
 
 import com.java.vidigal.code.request.Translation;
+import com.java.vidigal.code.request.TranslationRequest;
 import com.java.vidigal.code.request.TranslationResponse;
+import com.java.vidigal.code.test.support.MutableClock;
 import com.java.vidigal.code.utilities.cache.TranslationCache;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
-import java.io.File;
 import java.io.IOException;
-import java.time.Clock;
-import java.time.Instant;
-import java.time.ZoneId;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
+import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * Unit tests for the {@link TranslationCache} class, verifying caching, eviction, thread safety,
- * and persistent storage functionality.
- * <p>
- * Designed for JDK 21, using a fixed {@link Clock} for deterministic time-based tests.
- */
 class TranslationCacheTest {
 
-    private final String persistentCachePath = "target/test-cache.json";
-    private TranslationCache cache;
-    private Clock fixedClock;
+    private static final long TTL_MILLIS = 1_000;
+    private static final long MAINTENANCE_INTERVAL_MILLIS = 3_600_000;
 
-    /**
-     * Sets up the test environment before each test. Initializes a fixed clock for deterministic
-     * time-based tests, creates a new cache instance, and ensures the persistent cache file is deleted.
-     */
-    @BeforeEach
-    void setUp() {
-        fixedClock = Clock.fixed(Instant.now(), ZoneId.systemDefault());
-        File targetDir = new File("target");
-        if (!targetDir.exists()) {
-            assertTrue(targetDir.mkdirs(), "Failed to create target directory");
+    private final MutableClock clock = new MutableClock();
+
+    @TempDir
+    private Path directory;
+
+    private TranslationCache cache(int maxSize) {
+        return new TranslationCache(TTL_MILLIS, maxSize, MAINTENANCE_INTERVAL_MILLIS, null, clock);
+    }
+
+    private TranslationCache persistentCache(Path file) {
+        return new TranslationCache(TTL_MILLIS, 10, MAINTENANCE_INTERVAL_MILLIS, file.toString(), clock);
+    }
+
+    private static TranslationRequest request(String... texts) {
+        return new TranslationRequest(List.of(texts), "es", "en");
+    }
+
+    private static TranslationResponse response(String text) {
+        return new TranslationResponse(List.of(new Translation(text, "en")));
+    }
+
+    @Test
+    void returnsWhatWasCached() {
+        try (TranslationCache cache = cache(10)) {
+            cache.put(request("Hello"), response("Hola"));
+
+            assertEquals(Optional.of(response("Hola")), cache.get(request("Hello")));
+            assertEquals(1, cache.getCacheHits());
+            assertEquals(1, cache.getCacheSize());
+            assertEquals(10, cache.getMaxCacheSize());
         }
-        cache = new TranslationCache(100, 2, false, null, fixedClock);
     }
 
-    /**
-     * Cleans up after each test by clearing the cache and deleting the persistent cache file.
-     */
-    @AfterEach
-    void tearDown() {
-        cache.clear();
-        File cacheFile = new File(persistentCachePath);
-        if (cacheFile.exists()) {
-            assertTrue(cacheFile.delete(), "Failed to delete persistent cache file");
+    @Test
+    void missesAnUnknownRequest() {
+        try (TranslationCache cache = cache(10)) {
+            cache.put(request("Hello"), response("Hola"));
+
+            assertTrue(cache.get(request("Bye")).isEmpty());
+            assertTrue(cache.get(new TranslationRequest(List.of("Hello"), "fr", "en")).isEmpty());
+            assertTrue(cache.get(new TranslationRequest(List.of("Hello"), "es", "de")).isEmpty());
+            assertEquals(3, cache.getCacheMisses());
         }
     }
 
-    /**
-     * Tests that a translation response can be cached and retrieved successfully, verifying
-     * cache hit counters and size.
-     */
     @Test
-    void shouldCacheAndRetrieveTranslation() {
+    void keepsRequestsWithDifferentSegmentationApart() {
+        try (TranslationCache cache = cache(10)) {
+            cache.put(request("ab", "c"), response("first"));
 
-        TranslationResponse response = new TranslationResponse(List.of(new Translation("Hola", "en")));
-        cache.put("Hello", "es", null, response);
-
-        TranslationResponse retrieved = cache.get("Hello", "es", null);
-
-        assertNotNull(retrieved, "Retrieved response should not be null");
-        assertEquals("Hola", retrieved.getTranslations().get(0).getText(), "Retrieved text should match");
-
-        assertEquals(1, cache.getCacheHits(), "Cache hits should be 1");
-        assertEquals(0, cache.getCacheMisses(), "Cache misses should be 0");
-        assertEquals(1, cache.getCacheSize(), "Cache size should be 1");
+            assertTrue(cache.get(request("a", "bc")).isEmpty());
+        }
     }
 
-    /**
-     * Tests that retrieving a non-cached translation returns null and increments the miss counter.
-     */
     @Test
-    void shouldReturnNullForNonCachedTranslation() {
+    void expiresEntriesAfterTheTimeToLive() {
+        try (TranslationCache cache = cache(10)) {
+            cache.put(request("Hello"), response("Hola"));
 
-        TranslationResponse retrieved = cache.get("Hello", "es", null);
-        assertNull(retrieved, "Non-cached response should be null");
-        assertEquals(0, cache.getCacheHits(), "Cache hits should be 0");
-        assertEquals(1, cache.getCacheMisses(), "Cache misses should be 1");
+            clock.advance(Duration.ofMillis(TTL_MILLIS));
+            assertTrue(cache.get(request("Hello")).isPresent());
 
+            clock.advance(Duration.ofMillis(1));
+            assertTrue(cache.get(request("Hello")).isEmpty());
+            assertEquals(0, cache.getCacheSize());
+        }
     }
 
-    /**
-     * Tests that an expired cache entry is evicted when retrieved after the TTL, resulting in a miss.
-     */
     @Test
-    void shouldEvictExpiredEntry() {
+    void neverExpiresEntriesWhenTheTimeToLiveIsZero() {
+        try (TranslationCache cache = new TranslationCache(0, 10)) {
+            cache.put(request("Hello"), response("Hola"));
+            cache.evictExpiredEntries();
 
-        TranslationResponse response = new TranslationResponse(List.of(new Translation("Hola", "en")));
-        cache.put("Hello", "es", null, response);
-
-        // Advance clock beyond TTL (100ms)
-        fixedClock = Clock.offset(fixedClock, java.time.Duration.ofMillis(101));
-        cache = new TranslationCache(100, 2, false, null, fixedClock);
-
-        TranslationResponse retrieved = cache.get("Hello", "es", null);
-
-        assertNull(retrieved, "Expired response should be null");
-        assertEquals(0, cache.getCacheHits(), "Cache hits should be 0");
-        assertEquals(1, cache.getCacheMisses(), "Cache misses should be 1");
-        assertEquals(0, cache.getCacheSize(), "Cache size should be 0");
+            assertTrue(cache.get(request("Hello")).isPresent());
+        }
     }
 
-    /**
-     * Tests that the least recently used entry is evicted when the cache exceeds its maximum size.
-     */
     @Test
-    void shouldEvictLruWhenOverCapacity() {
+    void evictsExpiredEntriesOnDemand() {
+        try (TranslationCache cache = cache(10)) {
+            cache.put(request("old"), response("viejo"));
+            clock.advance(Duration.ofMillis(TTL_MILLIS + 1));
+            cache.put(request("new"), response("nuevo"));
 
-        TranslationResponse response = new TranslationResponse(List.of(new Translation("Hola", "en")));
+            cache.evictExpiredEntries();
 
-        cache.put("Text1", "es", null, response);
-        cache.put("Text2", "es", null, response);
-        cache.put("Text3", "es", null, response);
-
-        TranslationResponse retrieved = cache.get("Text1", "es", null);
-        assertNull(retrieved, "LRU entry should be evicted");
-        assertEquals(2, cache.getCacheSize(), "Cache size should be 2");
+            assertEquals(List.of(response("nuevo")),
+                    cache.getAllCache().stream().map(TranslationCache.CacheEntry::response).toList());
+        }
     }
 
-    /**
-     * Tests thread safety by performing concurrent put and get operations, ensuring consistent cache state.
-     *
-     * @throws InterruptedException if the test is interrupted while waiting for threads to complete.
-     */
     @Test
-    void shouldHandleConcurrentAccess() throws InterruptedException {
-        cache = new TranslationCache(3_600_000, 1000, false, null, fixedClock);
-        TranslationResponse response = new TranslationResponse(List.of(new Translation("Hola", "en")));
-        ExecutorService executor = Executors.newFixedThreadPool(10);
-        CountDownLatch latch = new CountDownLatch(20);
+    void evictsTheLeastRecentlyUsedEntryWhenFull() {
+        try (TranslationCache cache = cache(2)) {
+            cache.put(request("one"), response("uno"));
+            cache.put(request("two"), response("dos"));
+            cache.get(request("one"));
 
-        for (int i = 0; i < 10; i++) {
-            executor.submit(() -> {
-                cache.put("Hello", "es", null, response);
-                latch.countDown();
-            });
-            executor.submit(() -> {
-                cache.get("Hello", "es", null);
-                latch.countDown();
-            });
+            cache.put(request("three"), response("tres"));
+
+            assertTrue(cache.get(request("one")).isPresent());
+            assertTrue(cache.get(request("two")).isEmpty());
+            assertTrue(cache.get(request("three")).isPresent());
+            assertEquals(2, cache.getCacheSize());
+        }
+    }
+
+    @Test
+    void computesTheHitRatio() {
+        try (TranslationCache cache = cache(10)) {
+            assertEquals(0.0, cache.getCacheHitRatio());
+            cache.put(request("Hello"), response("Hola"));
+
+            cache.get(request("Hello"));
+            cache.get(request("Hello"));
+            cache.get(request("Hello"));
+            cache.get(request("Bye"));
+
+            assertEquals(0.75, cache.getCacheHitRatio());
+        }
+    }
+
+    @Test
+    void staysUsableAfterBeingCleared() {
+        try (TranslationCache cache = cache(10)) {
+            cache.put(request("Hello"), response("Hola"));
+            cache.get(request("Hello"));
+
+            cache.clear();
+
+            assertEquals(0, cache.getCacheSize());
+            assertEquals(0, cache.getCacheHits());
+            cache.put(request("Bye"), response("Adios"));
+            assertTrue(cache.get(request("Bye")).isPresent());
+        }
+    }
+
+    @Test
+    void survivesConcurrentAccess() {
+        try (TranslationCache cache = cache(1_000)) {
+            try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                IntStream.range(0, 500).forEach(i -> executor.submit(() -> {
+                    cache.put(request("text-" + i), response("texto-" + i));
+                    cache.get(request("text-" + i));
+                }));
+            }
+
+            assertEquals(500, cache.getCacheSize());
+            assertEquals(500, cache.getCacheHits());
+        }
+    }
+
+    @Test
+    void restoresPersistedEntriesInANewCache() {
+        Path file = directory.resolve("nested").resolve("cache.json");
+        try (TranslationCache cache = persistentCache(file)) {
+            cache.put(request("Hello", "World"), response("Hola"));
         }
 
-        assertTrue(latch.await(5, TimeUnit.SECONDS), "All tasks should complete within 5 seconds");
-        assertTrue(cache.getCacheHits() > 0, "At least one cache hit should occur");
-        assertEquals(1, cache.getCacheSize(), "Cache should contain exactly one entry");
-        executor.shutdown();
-        assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS), "Executor should terminate");
+        try (TranslationCache restored = persistentCache(file)) {
+            assertEquals(Optional.of(response("Hola")), restored.get(request("Hello", "World")));
+        }
     }
 
-    /**
-     * Tests that clearing the cache removes all entries and resets counters.
-     */
     @Test
-    void shouldClearCache() {
+    void writesToDiskOnlyWhenFlushed() {
+        Path file = directory.resolve("cache.json");
+        try (TranslationCache cache = persistentCache(file)) {
+            cache.put(request("Hello"), response("Hola"));
+            assertFalse(Files.exists(file));
 
-        TranslationResponse response = new TranslationResponse(List.of(new Translation("Hola", "en")));
-        cache.put("Hello", "es", null, response);
+            cache.flush();
 
-        cache.clear();
-
-        assertEquals(0, cache.getCacheSize(), "Cache size should be 0 after clear");
-        assertEquals(0, cache.getCacheHits(), "Cache hits should be 0 after clear");
-        assertEquals(0, cache.getCacheMisses(), "Cache misses should be 0 after clear");
+            assertTrue(Files.exists(file));
+        }
     }
 
-    /**
-     * Tests that the cache hit ratio is calculated correctly based on hits and misses.
-     */
     @Test
-    void shouldCalculateCacheHitRatio() {
-        TranslationResponse response = new TranslationResponse(List.of(new Translation("Hola", "en")));
-        cache.put("Hello", "es", null, response);
-        cache.get("Hello", "es", null); // Hit
-        cache.get("World", "es", null); // Miss
+    void doesNotRestoreExpiredEntries() {
+        Path file = directory.resolve("cache.json");
+        try (TranslationCache cache = persistentCache(file)) {
+            cache.put(request("Hello"), response("Hola"));
+        }
+        clock.advance(Duration.ofMillis(TTL_MILLIS + 1));
 
-        assertEquals(0.5, cache.getCacheHitRatio(), 0.01, "Cache hit ratio should be 0.5");
+        try (TranslationCache restored = persistentCache(file)) {
+            assertEquals(0, restored.getCacheSize());
+        }
     }
 
-    /**
-     * Tests persistent cache functionality by saving an entry to disk, creating a new cache instance,
-     * and verifying that the entry is loaded correctly.
-     *
-     * @throws IOException if an I/O error occurs while reading the cache file.
-     */
     @Test
-    void shouldPersistAndLoadCache() throws IOException {
-        cache = new TranslationCache(3_600_000, 2, true, persistentCachePath, fixedClock);
-        TranslationResponse response = new TranslationResponse(List.of(new Translation("Hola", "en")));
-        cache.put("Hello", "es", null, response);
+    void deletesThePersistentFileWhenCleared() {
+        Path file = directory.resolve("cache.json");
+        try (TranslationCache cache = persistentCache(file)) {
+            cache.put(request("Hello"), response("Hola"));
+            cache.flush();
 
-        // Verify that the cache file was created
-        File cacheFile = new File(persistentCachePath);
-        assertTrue(cacheFile.exists(), "Cache file should exist after put");
+            cache.clear();
 
-        // Create a new cache instance to simulate restart
-        TranslationCache newCache = new TranslationCache(3_600_000, 2, true, persistentCachePath, fixedClock);
-
-        TranslationResponse retrieved = newCache.get("Hello", "es", null);
-        assertNotNull(retrieved, "Retrieved response should not be null");
-        assertEquals("Hola", retrieved.getTranslations().get(0).getText(), "Retrieved text should match");
-        assertEquals(1, newCache.getCacheSize(), "New cache should contain one entry");
+            assertFalse(Files.exists(file));
+        }
     }
 
-    /**
-     * Tests that clearing the cache deletes the persistent cache file.
-     */
     @Test
-    void shouldClearPersistentCacheFile() {
-        cache = new TranslationCache(3_600_000, 2, true, persistentCachePath, fixedClock);
-        TranslationResponse response = new TranslationResponse(List.of(new Translation("Hola", "en")));
-        cache.put("Hello", "es", null, response);
+    void ignoresACorruptedPersistentFile() throws IOException {
+        Path file = directory.resolve("cache.json");
+        Files.writeString(file, "{ not a cache");
 
-        File cacheFile = new File(persistentCachePath);
-        assertTrue(cacheFile.exists(), "Cache file should exist after put");
-        cache.clear();
-        assertFalse(cacheFile.exists(), "Cache file should be deleted after clear");
+        try (TranslationCache cache = persistentCache(file)) {
+            assertEquals(0, cache.getCacheSize());
+        }
+    }
+
+    @Test
+    void rejectsInvalidSettings() {
+        assertThrows(IllegalArgumentException.class, () -> new TranslationCache(-1, 10));
+        assertThrows(IllegalArgumentException.class, () -> new TranslationCache(1_000, 0));
+        assertThrows(IllegalArgumentException.class, () -> new TranslationCache(1_000, 10, 999, null, clock));
+        assertThrows(IllegalArgumentException.class, () -> new TranslationCache(1_000, 10, 1_000, " ", clock));
     }
 }

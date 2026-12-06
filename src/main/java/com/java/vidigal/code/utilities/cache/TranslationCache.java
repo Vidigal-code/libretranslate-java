@@ -2,398 +2,376 @@ package com.java.vidigal.code.utilities.cache;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.java.vidigal.code.request.TranslationRequest;
 import com.java.vidigal.code.request.TranslationResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Clock;
-import java.time.Instant;
-import java.util.*;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * A thread-safe cache for storing {@link TranslationResponse} objects.
+ * A thread-safe cache of translation responses keyed by the full {@link TranslationRequest}.
  * <p>
- * Supports time-to-live (TTL) expiration, least-recently-used (LRU) eviction with O(1) complexity,
- * and optional persistent storage to disk using JSON. Uses a synchronized {@link LinkedHashMap}
- * with access-order enabled for efficient LRU eviction and thread safety, with periodic cleanup
- * of expired entries via a {@link ScheduledExecutorService}.
+ * Entries expire after a time-to-live and the least recently used entry is evicted in O(1) when
+ * the cache is full. Optionally the cache is persisted as JSON: it is loaded on creation and
+ * written by a background maintenance task, by {@link #flush()} and by {@link #close()}, so a
+ * crash loses at most the entries added since the last maintenance run.
  * </p>
- *
- * @author Vidigal
  */
-public class TranslationCache {
+public final class TranslationCache implements AutoCloseable {
 
     private static final Logger logger = LoggerFactory.getLogger(TranslationCache.class);
-    private static final long LOG_FREQUENCY = 100;
-    private final Map<String, CacheEntry> cache;
-    private final AtomicLong cacheHits = new AtomicLong(0);
-    private final AtomicLong cacheMisses = new AtomicLong(0);
-    private final AtomicLong accessCount = new AtomicLong(0);
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final TypeReference<List<PersistedEntry>> PERSISTED_TYPE = new TypeReference<>() {
+    };
+    private static final long MIN_MAINTENANCE_INTERVAL_MILLIS = 1_000;
+    private static final float LOAD_FACTOR = 0.75f;
+
+    private final ReentrantLock lock = new ReentrantLock();
+    private final ReentrantLock flushLock = new ReentrantLock();
+    private final Map<TranslationRequest, CacheEntry> entries;
+    private final AtomicLong cacheHits = new AtomicLong();
+    private final AtomicLong cacheMisses = new AtomicLong();
+    private final AtomicBoolean dirty = new AtomicBoolean();
     private final long ttlMillis;
     private final int maxCacheSize;
-    private final ScheduledExecutorService cleanupScheduler;
-    private final boolean persistentCacheEnabled;
-    private final String persistentCachePath;
-    private final ObjectMapper objectMapper;
+    private final Path persistentCachePath;
     private final Clock clock;
+    private final ScheduledExecutorService maintenanceScheduler;
 
     /**
-     * Constructs a cache with the specified parameters.
+     * Creates an in-memory cache.
      *
-     * @param ttlMillis              time-to-live in milliseconds; 0 disables TTL
-     * @param maxCacheSize           maximum number of entries, must be positive
-     * @param persistentCacheEnabled whether to enable disk persistence
-     * @param persistentCachePath    file path for persistence, required if enabled
-     * @throws IllegalArgumentException if parameters are invalid
+     * @param ttlMillis    the time-to-live in milliseconds; 0 disables expiration
+     * @param maxCacheSize the maximum number of entries, must be positive
+     * @throws IllegalArgumentException if any parameter is invalid
      */
-    public TranslationCache(long ttlMillis, int maxCacheSize, boolean persistentCacheEnabled, String persistentCachePath) {
-        this(ttlMillis, maxCacheSize, persistentCacheEnabled, persistentCachePath, Clock.systemUTC());
+    public TranslationCache(long ttlMillis, int maxCacheSize) {
+        this(ttlMillis, maxCacheSize, defaultMaintenanceInterval(ttlMillis), null, Clock.systemUTC());
     }
 
     /**
-     * Constructs a cache with a custom clock for testing.
+     * Creates a cache with full control over maintenance, persistence and time source.
      *
-     * @param ttlMillis              time-to-live in milliseconds; 0 disables TTL
-     * @param maxCacheSize           maximum number of entries, must be positive
-     * @param persistentCacheEnabled whether to enable disk persistence
-     * @param persistentCachePath    file path for persistence, required if enabled
-     * @param clock                  clock for timestamp calculations
-     * @throws IllegalArgumentException if parameters or clock are invalid
+     * @param ttlMillis                 the time-to-live in milliseconds; 0 disables expiration
+     * @param maxCacheSize              the maximum number of entries, must be positive
+     * @param maintenanceIntervalMillis how often expired entries are evicted and the cache is
+     *                                  flushed to disk, at least 1000
+     * @param persistentCachePath       the cache file, or {@code null} to keep the cache in memory only
+     * @param clock                     the time source
+     * @throws IllegalArgumentException if any parameter is invalid
      */
-    public TranslationCache(long ttlMillis, int maxCacheSize, boolean persistentCacheEnabled, String persistentCachePath, Clock clock) {
+    public TranslationCache(long ttlMillis, int maxCacheSize, long maintenanceIntervalMillis,
+                            String persistentCachePath, Clock clock) {
         if (ttlMillis < 0) {
             throw new IllegalArgumentException("TTL must be non-negative");
         }
         if (maxCacheSize <= 0) {
             throw new IllegalArgumentException("Maximum cache size must be positive");
         }
-        if (persistentCacheEnabled && (persistentCachePath == null || persistentCachePath.isBlank())) {
-            throw new IllegalArgumentException("Persistent cache path must not be null or blank when persistence is enabled");
+        if (maintenanceIntervalMillis < MIN_MAINTENANCE_INTERVAL_MILLIS) {
+            throw new IllegalArgumentException(
+                    "Maintenance interval must be at least " + MIN_MAINTENANCE_INTERVAL_MILLIS + " ms");
+        }
+        if (persistentCachePath != null && persistentCachePath.isBlank()) {
+            throw new IllegalArgumentException("Persistent cache path must not be blank");
         }
         this.ttlMillis = ttlMillis;
         this.maxCacheSize = maxCacheSize;
-        this.persistentCacheEnabled = persistentCacheEnabled;
-        this.persistentCachePath = persistentCachePath;
-        this.objectMapper = new ObjectMapper();
-        this.clock = Objects.requireNonNull(clock, "Clock must not be null");
-        this.cache = Collections.synchronizedMap(new LinkedHashMap<>(maxCacheSize, 0.75f, true) {
+        this.persistentCachePath = persistentCachePath == null ? null : Path.of(persistentCachePath);
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.entries = new LinkedHashMap<>(16, LOAD_FACTOR, true) {
             @Override
-            protected boolean removeEldestEntry(Map.Entry<String, CacheEntry> eldest) {
-                return size() > maxCacheSize;
+            protected boolean removeEldestEntry(Map.Entry<TranslationRequest, CacheEntry> eldest) {
+                return size() > TranslationCache.this.maxCacheSize;
             }
-        });
-        if (persistentCacheEnabled) {
-            loadCacheFromDisk();
-        }
-        this.cleanupScheduler = ttlMillis > 0 ? Executors.newScheduledThreadPool(1) : null;
-        if (cleanupScheduler != null) {
-            long cleanupInterval = Math.max(ttlMillis / 2, 1000);
-            cleanupScheduler.scheduleAtFixedRate(this::evictExpiredEntries, cleanupInterval, cleanupInterval, TimeUnit.MILLISECONDS);
-            logger.debug("Started cache cleanup scheduler with interval {}ms", cleanupInterval);
-        }
+        };
+        loadFromDisk();
+        this.maintenanceScheduler = startMaintenance(maintenanceIntervalMillis);
+    }
+
+    private static long defaultMaintenanceInterval(long ttlMillis) {
+        return Math.max(ttlMillis / 2, MIN_MAINTENANCE_INTERVAL_MILLIS);
     }
 
     /**
-     * Retrieves a translation response from the cache.
+     * Looks up the cached response of a request.
      *
-     * @param text       the input text
-     * @param targetLang the target language code
-     * @param sourceLang the source language code, or null
-     * @return the cached response, or null if not found or expired
+     * @param request the translation request
+     * @return the cached response, or empty if absent or expired
      */
-    public TranslationResponse get(String text, String targetLang, String sourceLang) {
-        return get(text, targetLang, sourceLang, false);
-    }
-
-    /**
-     * Retrieves a translation response, optionally ignoring TTL.
-     *
-     * @param text       the input text
-     * @param targetLang the target language code
-     * @param sourceLang the source language code, or null
-     * @param ignoreTtl  whether to bypass TTL checks
-     * @return the cached response, or null if not found or expired (unless ignoreTtl is true)
-     */
-    public TranslationResponse get(String text, String targetLang, String sourceLang, boolean ignoreTtl) {
-        CacheKey key = new CacheKey(text, targetLang, sourceLang);
-        String keyStr = key.toString();
-        TranslationResponse response = null;
+    public Optional<TranslationResponse> get(TranslationRequest request) {
+        Objects.requireNonNull(request, "request");
         CacheEntry entry;
-        synchronized (cache) {
-            entry = cache.get(keyStr);
-        }
-        if (entry != null) {
-            if (ttlMillis > 0 && !ignoreTtl && (Instant.now(clock).toEpochMilli() - entry.timestamp()) > ttlMillis) {
-                synchronized (cache) {
-                    cache.remove(keyStr);
-                }
-                cacheMisses.incrementAndGet();
-                if (shouldLog()) logger.debug("Cache miss (expired) for key: {}", keyStr);
-            } else {
-                response = entry.response();
-                cacheHits.incrementAndGet();
-                if (shouldLog()) logger.debug("Cache hit for key: {}", keyStr);
-            }
-        } else {
-            cacheMisses.incrementAndGet();
-            if (shouldLog()) logger.debug("Cache miss for key: {}", keyStr);
-        }
-        return response;
-    }
-
-    /**
-     * Stores a translation response in the cache.
-     * <p>
-     * Automatically evicts the least-recently-used entry if the cache is full, using O(1) LRU policy.
-     * Saves to disk if persistence is enabled.
-     * </p>
-     *
-     * @param text       the input text
-     * @param targetLang the target language code
-     * @param sourceLang the source language code, or null
-     * @param response   the translation response to cache
-     */
-    public void put(String text, String targetLang, String sourceLang, TranslationResponse response) {
-        CacheKey key = new CacheKey(text, targetLang, sourceLang);
-        String keyStr = key.toString();
-        synchronized (cache) {
-            cache.put(keyStr, new CacheEntry(response, Instant.now(clock).toEpochMilli()));
-        }
-        if (persistentCacheEnabled) {
-            saveCacheToDisk();
-        }
-        if (shouldLog()) logger.debug("Cached translation for key: {}", keyStr);
-    }
-
-    /**
-     * Clears the cache and shuts down the cleanup scheduler.
-     */
-    public void clear() {
+        lock.lock();
         try {
-            synchronized (cache) {
-                cache.clear();
-            }
-            cacheHits.set(0);
-            cacheMisses.set(0);
-            if (persistentCacheEnabled) {
-                clearPersistentCache();
+            entry = entries.get(request);
+            if (entry != null && isExpired(entry, clock.millis())) {
+                entries.remove(request);
+                dirty.set(true);
+                entry = null;
             }
         } finally {
-            shutdownCleanupScheduler();
+            lock.unlock();
+        }
+        if (entry == null) {
+            cacheMisses.incrementAndGet();
+            return Optional.empty();
+        }
+        cacheHits.incrementAndGet();
+        return Optional.of(entry.response());
+    }
+
+    /**
+     * Caches the response of a request, evicting the least recently used entry if the cache is full.
+     *
+     * @param request  the translation request
+     * @param response the response to cache
+     */
+    public void put(TranslationRequest request, TranslationResponse response) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(response, "response");
+        lock.lock();
+        try {
+            entries.put(request, new CacheEntry(response, clock.millis()));
+        } finally {
+            lock.unlock();
+        }
+        dirty.set(true);
+    }
+
+    /**
+     * Removes every entry, resets the statistics and deletes the persistent cache file.
+     * The cache remains usable afterwards.
+     */
+    public void clear() {
+        lock.lock();
+        try {
+            entries.clear();
+        } finally {
+            lock.unlock();
+        }
+        cacheHits.set(0);
+        cacheMisses.set(0);
+        dirty.set(false);
+        deletePersistentFile();
+    }
+
+    /**
+     * Removes the entries whose time-to-live has elapsed.
+     */
+    public void evictExpiredEntries() {
+        if (ttlMillis == 0) {
+            return;
+        }
+        long now = clock.millis();
+        lock.lock();
+        try {
+            if (entries.values().removeIf(entry -> isExpired(entry, now))) {
+                dirty.set(true);
+            }
+        } finally {
+            lock.unlock();
         }
     }
 
     /**
-     * Retrieves all cache entries.
+     * Writes the cache to the persistent file if persistence is enabled and there are unsaved changes.
      *
-     * @return an unmodifiable list of cache entries
+     * @throws UncheckedIOException if the file cannot be written
+     */
+    public void flush() {
+        if (persistentCachePath == null || !dirty.compareAndSet(true, false)) {
+            return;
+        }
+        flushLock.lock();
+        try {
+            writeToDisk(snapshot());
+        } catch (IOException e) {
+            dirty.set(true);
+            throw new UncheckedIOException("Failed to save persistent cache to " + persistentCachePath, e);
+        } finally {
+            flushLock.unlock();
+        }
+    }
+
+    /**
+     * Stops the maintenance task and flushes the cache to disk. Entries stay readable.
+     */
+    @Override
+    public void close() {
+        if (maintenanceScheduler != null) {
+            maintenanceScheduler.shutdownNow();
+        }
+        try {
+            flush();
+        } catch (UncheckedIOException e) {
+            logger.error("Failed to flush the persistent cache on close", e);
+        }
+    }
+
+    /**
+     * @return an immutable snapshot of the cache entries, least recently used first
      */
     public List<CacheEntry> getAllCache() {
-        List<CacheEntry> entries;
-        synchronized (cache) {
-            entries = new ArrayList<>(cache.values());
+        lock.lock();
+        try {
+            return List.copyOf(entries.values());
+        } finally {
+            lock.unlock();
         }
-        logger.debug("Retrieved {} cache entries", entries.size());
-        return List.copyOf(entries);
     }
 
     /**
-     * Calculates the cache hit ratio.
-     *
-     * @return the hit ratio, or 0.0 if no accesses
+     * @return the ratio of hits to lookups, or 0.0 if there was no lookup
      */
     public double getCacheHitRatio() {
-        long total = cacheHits.get() + cacheMisses.get();
-        return total == 0 ? 0.0 : (double) cacheHits.get() / total;
+        long hits = cacheHits.get();
+        long total = hits + cacheMisses.get();
+        return total == 0 ? 0.0 : (double) hits / total;
     }
 
     /**
-     * Returns the number of cache hits.
-     *
-     * @return the total cache hits
+     * @return the number of lookups answered from the cache
      */
     public long getCacheHits() {
         return cacheHits.get();
     }
 
     /**
-     * Returns the number of cache misses.
-     *
-     * @return the total cache misses
+     * @return the number of lookups that found no usable entry
      */
     public long getCacheMisses() {
         return cacheMisses.get();
     }
 
     /**
-     * Returns the current cache size.
-     *
-     * @return the number of entries in the cache
+     * @return the current number of entries
      */
     public int getCacheSize() {
-        synchronized (cache) {
-            return cache.size();
+        lock.lock();
+        try {
+            return entries.size();
+        } finally {
+            lock.unlock();
         }
     }
 
     /**
-     * Returns the maximum cache size.
-     *
      * @return the maximum number of entries
      */
     public int getMaxCacheSize() {
         return maxCacheSize;
     }
 
-    /**
-     * Evicts expired cache entries based on TTL.
-     */
-    private void evictExpiredEntries() {
-        if (ttlMillis <= 0) return;
-        long currentTime = Instant.now(clock).toEpochMilli();
-        synchronized (cache) {
-            cache.entrySet().removeIf(entry -> currentTime - entry.getValue().timestamp() > ttlMillis);
-        }
-        if (persistentCacheEnabled) {
-            saveCacheToDisk();
-        }
-        logger.debug("Evicted expired cache entries, current size: {}", getCacheSize());
+    private boolean isExpired(CacheEntry entry, long now) {
+        return ttlMillis > 0 && now - entry.timestamp() > ttlMillis;
     }
 
-    /**
-     * Shuts down the cleanup scheduler gracefully.
-     */
-    private void shutdownCleanupScheduler() {
-        if (cleanupScheduler != null) {
-            cleanupScheduler.shutdown();
-            try {
-                if (!cleanupScheduler.awaitTermination(5, TimeUnit.SECONDS)) {
-                    logger.warn("Cleanup scheduler did not terminate in 5s, forcing shutdown");
-                    cleanupScheduler.shutdownNow();
+    private ScheduledExecutorService startMaintenance(long intervalMillis) {
+        if (ttlMillis == 0 && persistentCachePath == null) {
+            return null;
+        }
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(
+                Thread.ofPlatform().daemon().name("libretranslate-cache-maintenance").factory());
+        scheduler.scheduleWithFixedDelay(this::runMaintenance, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+        return scheduler;
+    }
+
+    private void runMaintenance() {
+        try {
+            evictExpiredEntries();
+            flush();
+        } catch (UncheckedIOException e) {
+            logger.error("Cache maintenance failed", e);
+        }
+    }
+
+    private List<PersistedEntry> snapshot() {
+        lock.lock();
+        try {
+            return entries.entrySet().stream()
+                    .map(entry -> new PersistedEntry(entry.getKey(), entry.getValue().response(), entry.getValue().timestamp()))
+                    .toList();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void writeToDisk(List<PersistedEntry> snapshot) throws IOException {
+        Path directory = persistentCachePath.toAbsolutePath().getParent();
+        Files.createDirectories(directory);
+        Path temporaryFile = Files.createTempFile(directory, "translation-cache", ".tmp");
+        try {
+            MAPPER.writeValue(temporaryFile.toFile(), snapshot);
+            Files.move(temporaryFile, persistentCachePath, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temporaryFile);
+        }
+        logger.debug("Saved {} cache entries to {}", snapshot.size(), persistentCachePath);
+    }
+
+    private void loadFromDisk() {
+        if (persistentCachePath == null || !Files.isRegularFile(persistentCachePath)) {
+            return;
+        }
+        try {
+            List<PersistedEntry> persisted = MAPPER.readValue(persistentCachePath.toFile(), PERSISTED_TYPE);
+            long now = clock.millis();
+            for (PersistedEntry entry : persisted) {
+                CacheEntry cacheEntry = new CacheEntry(entry.response(), entry.timestamp());
+                if (!isExpired(cacheEntry, now)) {
+                    entries.put(entry.request(), cacheEntry);
                 }
-            } catch (InterruptedException e) {
-                logger.error("Interrupted during scheduler shutdown", e);
-                cleanupScheduler.shutdownNow();
-                Thread.currentThread().interrupt();
             }
-        }
-    }
-
-    /**
-     * Loads the persistent cache from disk.
-     */
-    private void loadCacheFromDisk() {
-        if (persistentCachePath == null || persistentCachePath.isBlank()) {
-            logger.warn("Persistent cache path is null or blank, skipping load");
-            return;
-        }
-        File cacheFile = new File(persistentCachePath);
-        if (!cacheFile.exists()) {
-            logger.debug("No persistent cache file at {}", persistentCachePath);
-            return;
-        }
-        try {
-            TypeReference<Map<String, CacheEntry>> typeRef = new TypeReference<>() {};
-            Map<String, CacheEntry> loadedCache = objectMapper.readValue(cacheFile, typeRef);
-            synchronized (cache) {
-                cache.putAll(loadedCache);
-            }
-            logger.info("Loaded {} entries from persistent cache at {}", loadedCache.size(), persistentCachePath);
+            logger.info("Loaded {} entries from persistent cache at {}", entries.size(), persistentCachePath);
         } catch (IOException e) {
-            logger.error("Failed to load persistent cache from {}: {}", persistentCachePath, e.getMessage(), e);
+            logger.warn("Ignoring unreadable persistent cache at {}", persistentCachePath, e);
         }
     }
 
-    /**
-     * Saves the cache to disk.
-     */
-    private void saveCacheToDisk() {
-        if (persistentCachePath == null || persistentCachePath.isBlank()) {
-            logger.warn("Persistent cache path is null or blank, skipping save");
+    private void deletePersistentFile() {
+        if (persistentCachePath == null) {
             return;
         }
-        File cacheFile = new File(persistentCachePath);
+        flushLock.lock();
         try {
-            File parentDir = cacheFile.getParentFile();
-            if (parentDir != null && !parentDir.exists()) {
-                parentDir.mkdirs();
-            }
-            synchronized (cache) {
-                objectMapper.writeValue(cacheFile, cache);
-            }
-            logger.debug("Saved cache to {}", persistentCachePath);
+            Files.deleteIfExists(persistentCachePath);
         } catch (IOException e) {
-            logger.error("Failed to save persistent cache to {}: {}", persistentCachePath, e.getMessage(), e);
+            throw new UncheckedIOException("Failed to delete persistent cache at " + persistentCachePath, e);
+        } finally {
+            flushLock.unlock();
         }
     }
 
     /**
-     * Deletes the persistent cache file.
-     */
-    private void clearPersistentCache() {
-        if (persistentCachePath == null || persistentCachePath.isBlank()) {
-            logger.warn("Persistent cache path is null or blank, skipping clear");
-            return;
-        }
-        File cacheFile = new File(persistentCachePath);
-        if (cacheFile.exists()) {
-            try {
-                Files.delete(cacheFile.toPath());
-                logger.debug("Deleted persistent cache file at {}", persistentCachePath);
-            } catch (IOException e) {
-                logger.error("Failed to delete persistent cache file at {}: {}", persistentCachePath, e.getMessage(), e);
-            }
-        }
-    }
-
-    /**
-     * Determines if logging is needed based on access frequency.
-     *
-     * @return true if logging is required
-     */
-    private boolean shouldLog() {
-        return accessCount.incrementAndGet() % LOG_FREQUENCY == 0;
-    }
-
-    /**
-     * Record for cache key based on text and languages.
-     *
-     * @param textHash   hash code of the input text
-     * @param targetLang target language code
-     * @param sourceLang source language code, or null if unspecified
-     */
-    private record CacheKey(long textHash, String targetLang, String sourceLang) {
-        /**
-         * Creates a cache key from text and languages.
-         *
-         * @param text       the input text
-         * @param targetLang the target language code
-         * @param sourceLang the source language code, or null
-         * @throws NullPointerException if text or targetLang is null
-         */
-        public CacheKey(String text, String targetLang, String sourceLang) {
-            this(Objects.hashCode(Objects.requireNonNull(text)), Objects.requireNonNull(targetLang), sourceLang);
-        }
-
-        @Override
-        public String toString() {
-            return textHash + ":" + targetLang + ":" + (sourceLang != null ? sourceLang : "null");
-        }
-    }
-
-    /**
-     * Record for a cache entry.
+     * A cached response.
      *
      * @param response  the cached translation response
-     * @param timestamp the entry creation time in milliseconds
+     * @param timestamp when the entry was stored, in epoch milliseconds
      */
     public record CacheEntry(TranslationResponse response, long timestamp) {
+    }
+
+    /**
+     * On-disk representation of a cache entry.
+     */
+    record PersistedEntry(TranslationRequest request, TranslationResponse response, long timestamp) {
     }
 }

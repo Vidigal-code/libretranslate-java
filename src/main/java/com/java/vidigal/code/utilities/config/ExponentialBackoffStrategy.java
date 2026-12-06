@@ -1,45 +1,23 @@
 package com.java.vidigal.code.utilities.config;
 
 /**
- * A strategy class for calculating delay times using exponential backoff.
- * <p>
- * Exponential backoff is commonly used in retry mechanisms to prevent overwhelming a system by
- * spacing out retry attempts after failures. The delay for each attempt is calculated as
- * {@code baseDelayMillis * multiplier^(attempt-1)}, capped at {@code maxDelayMillis}.
- * </p>
- * <p>
- * Example:
+ * Exponential backoff: the delay for attempt {@code n} is
+ * {@code baseDelayMillis * multiplier^(n-1)}, capped at {@code maxDelayMillis}.
  * <pre>{@code
- * ExponentialBackoffStrategy strategy = new ExponentialBackoffStrategy(100, 2.0, 10000);
- * long delay = strategy.getNextDelay(3); // Returns 400 ms (100 * 2.0^(3-1))
+ * RetryStrategy strategy = new ExponentialBackoffStrategy(100, 2.0, 10_000);
+ * strategy.getNextDelay(3); // 400 ms
  * }</pre>
- * </p>
- *
- * @author Vidigal
  */
 public class ExponentialBackoffStrategy implements RetryStrategy {
 
-    /**
-     * The initial base delay in milliseconds.
-     */
     private final long baseDelayMillis;
-
-    /**
-     * The multiplier applied to the delay at each retry attempt.
-     */
     private final double multiplier;
-
-    /**
-     * The maximum delay allowed in milliseconds.
-     */
     private final long maxDelayMillis;
 
     /**
-     * Constructs an {@code ExponentialBackoffStrategy} with specified parameters.
-     *
-     * @param baseDelayMillis the initial delay in milliseconds before retrying, must be positive
-     * @param multiplier      the factor by which the delay increases per attempt, must be greater than 1.0
-     * @param maxDelayMillis  the maximum delay allowed in milliseconds, must be positive and at least baseDelayMillis
+     * @param baseDelayMillis the delay before the first retry, must be positive
+     * @param multiplier      the growth factor applied per attempt, must be greater than 1.0
+     * @param maxDelayMillis  the upper bound for any delay, must be at least {@code baseDelayMillis}
      * @throws IllegalArgumentException if any parameter is invalid
      */
     public ExponentialBackoffStrategy(long baseDelayMillis, double multiplier, long maxDelayMillis) {
@@ -48,9 +26,6 @@ public class ExponentialBackoffStrategy implements RetryStrategy {
         }
         if (multiplier <= 1.0) {
             throw new IllegalArgumentException("Multiplier must be greater than 1.0");
-        }
-        if (maxDelayMillis <= 0) {
-            throw new IllegalArgumentException("Maximum delay must be positive");
         }
         if (maxDelayMillis < baseDelayMillis) {
             throw new IllegalArgumentException("Maximum delay must be at least equal to base delay");
@@ -61,10 +36,8 @@ public class ExponentialBackoffStrategy implements RetryStrategy {
     }
 
     /**
-     * Calculates the next delay based on the retry attempt number.
+     * {@inheritDoc}
      *
-     * @param attempt the current attempt number, starting from 1
-     * @return the calculated delay in milliseconds, capped at the maximum delay
      * @throws IllegalArgumentException if attempt is not positive
      */
     @Override
@@ -72,6 +45,7 @@ public class ExponentialBackoffStrategy implements RetryStrategy {
         if (attempt <= 0) {
             throw new IllegalArgumentException("Attempt number must be positive");
         }
-        return Math.min((long) (baseDelayMillis * Math.pow(multiplier, (double) attempt - 1)), maxDelayMillis);
+        double delay = baseDelayMillis * Math.pow(multiplier, attempt - 1.0);
+        return delay >= maxDelayMillis ? maxDelayMillis : (long) delay;
     }
 }

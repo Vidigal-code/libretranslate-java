@@ -1,16 +1,18 @@
 package com.java.vidigal.code.exception;
 
 /**
- * Exception for failures in LibreTranslate API requests, including HTTP status code.
+ * Raised when the LibreTranslate API answers with an error status or a payload that cannot be understood.
  */
 public class LibreTranslateApiException extends LibreTranslateException {
+
+    @java.io.Serial
+    private static final long serialVersionUID = 1L;
+
     private final int statusCode;
 
     /**
-     * Constructs a new LibreTranslateApiException with the specified message and status code.
-     *
-     * @param message    The detail message.
-     * @param statusCode The HTTP status code of the failed request.
+     * @param message    the detail message
+     * @param statusCode the HTTP status code returned by the API
      */
     public LibreTranslateApiException(String message, int statusCode) {
         super(message);
@@ -18,9 +20,17 @@ public class LibreTranslateApiException extends LibreTranslateException {
     }
 
     /**
-     * Returns the HTTP status code associated with this exception.
-     *
-     * @return The HTTP status code.
+     * @param message    the detail message
+     * @param statusCode the HTTP status code returned by the API
+     * @param cause      the underlying cause
+     */
+    public LibreTranslateApiException(String message, int statusCode, Throwable cause) {
+        super(message, cause);
+        this.statusCode = statusCode;
+    }
+
+    /**
+     * @return the HTTP status code returned by the API
      */
     public int getStatusCode() {
         return statusCode;

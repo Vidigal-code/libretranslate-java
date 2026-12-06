@@ -1,27 +1,39 @@
 package com.java.vidigal.code.language;
 
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * Enumeration of languages supported by LibreTranslate, with ISO language codes.
+ * Languages served by the public LibreTranslate models, with the codes expected by the API.
+ * <p>
+ * A self-hosted instance may offer a different set; use
+ * {@link LanguageRegistry#fetchFromApi(String)} to load the languages an instance really supports.
+ * </p>
  */
 public enum Language {
-    ENGLISH("en"),
-    ALBANESE("sq"),
+    ALBANIAN("sq"),
     ARABIC("ar"),
     AZERBAIJANI("az"),
-    RUSSIAN("ru"),
+    BASQUE("eu"),
+    BENGALI("bn"),
+    BULGARIAN("bg"),
     CATALAN("ca"),
     CHINESE("zh"),
+    CHINESE_SIMPLIFIED("zh-Hans"),
+    CHINESE_TRADITIONAL("zh-Hant"),
     CZECH("cs"),
     DANISH("da"),
     DUTCH("nl"),
+    ENGLISH("en"),
     ESPERANTO("eo"),
+    ESTONIAN("et"),
     FINNISH("fi"),
     FRENCH("fr"),
+    GALICIAN("gl"),
     GERMAN("de"),
     GREEK("el"),
     HEBREW("he"),
@@ -32,19 +44,37 @@ public enum Language {
     ITALIAN("it"),
     JAPANESE("ja"),
     KOREAN("ko"),
+    KYRGYZ("ky"),
+    LATVIAN("lv"),
+    LITHUANIAN("lt"),
+    MALAY("ms"),
+    NORWEGIAN_BOKMAL("nb"),
     PERSIAN("fa"),
     POLISH("pl"),
     PORTUGUESE("pt"),
+    PORTUGUESE_BRAZIL("pt-BR"),
+    ROMANIAN("ro"),
+    RUSSIAN("ru"),
+    SERBIAN("sr"),
     SLOVAK("sk"),
+    SLOVENIAN("sl"),
     SPANISH("es"),
+    SWAHILI("sw"),
     SWEDISH("sv"),
+    TAGALOG("tl"),
+    THAI("th"),
     TURKISH("tr"),
     UKRAINIAN("uk"),
+    URDU("ur"),
+    VIETNAMESE("vi"),
+    /**
+     * Lets the API detect the source language. Only valid as a source language.
+     */
     AUTO("auto");
 
-    private static final Map<String, Language> CODE_TO_LANGUAGE_MAP =
-            Arrays.stream(values())
-                    .collect(Collectors.toMap(lang -> lang.getCode().toLowerCase(), Function.identity()));
+    private static final Map<String, Language> BY_CODE = Arrays.stream(values())
+            .collect(Collectors.toUnmodifiableMap(language -> language.code.toLowerCase(Locale.ROOT), Function.identity()));
+
     private final String code;
 
     Language(String code) {
@@ -52,22 +82,20 @@ public enum Language {
     }
 
     /**
-     * Finds a Language by its code, case-insensitively.
+     * Finds a language by its code, ignoring case.
      *
-     * @param code The language code (e.g., "EN", "fr").
-     * @return An Optional containing the Language, or empty if not found.
+     * @param code the language code (e.g. {@code "EN"}, {@code "pt-br"})
+     * @return the matching language, or empty if the code is unknown, null or blank
      */
-    public static java.util.Optional<Language> fromCode(String code) {
+    public static Optional<Language> fromCode(String code) {
         if (code == null || code.isBlank()) {
-            return java.util.Optional.empty();
+            return Optional.empty();
         }
-        return java.util.Optional.ofNullable(CODE_TO_LANGUAGE_MAP.get(code.toLowerCase()));
+        return Optional.ofNullable(BY_CODE.get(code.toLowerCase(Locale.ROOT)));
     }
 
     /**
-     * Returns the ISO language code.
-     *
-     * @return The language code string.
+     * @return the language code as expected by the API
      */
     public String getCode() {
         return code;
@@ -75,6 +103,6 @@ public enum Language {
 
     @Override
     public String toString() {
-        return this.code;
+        return code;
     }
 }

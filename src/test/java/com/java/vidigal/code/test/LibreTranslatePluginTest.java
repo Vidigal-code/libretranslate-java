@@ -2,205 +2,243 @@ package com.java.vidigal.code.test;
 
 import com.java.vidigal.code.LibreTranslatePlugin;
 import com.java.vidigal.code.client.LibreTranslateClient;
-import com.java.vidigal.code.client.LibreTranslateClientImpl;
 import com.java.vidigal.code.exception.LibreTranslateException;
 import com.java.vidigal.code.language.LanguageRegistry;
-import com.java.vidigal.code.utilities.cache.TranslationCache;
+import com.java.vidigal.code.request.Translation;
+import com.java.vidigal.code.request.TranslationRequest;
+import com.java.vidigal.code.request.TranslationResponse;
+import com.java.vidigal.code.test.support.StubLibreTranslateServer;
 import com.java.vidigal.code.utilities.config.LibreTranslateConfig;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.mockito.Mock;
-import org.mockito.MockitoAnnotations;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 
-import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.function.Function;
 
-import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * Unit tests for the {@link LibreTranslatePlugin} class.
- * <p>
- * Tests the functionality of the {@link LibreTranslatePlugin}, including single and batch translations,
- * asynchronous operations, caching, rate limiting, error handling, and thread auto-closure. Uses mocked
- * dependencies to isolate the plugin's behavior.
- * </p>
- */
 class LibreTranslatePluginTest {
 
-    @Mock
-    private LibreTranslateClient libreTranslateClient;
+    private final FakeClient client = new FakeClient();
+    private final LibreTranslatePlugin plugin = new LibreTranslatePlugin(client, new LanguageRegistry());
 
-    @Mock
-    private LanguageRegistry languageRegistry;
-
-    private LibreTranslatePlugin plugin;
-    private LibreTranslateConfig config;
-    private AutoCloseable mocks;
-
-    @BeforeEach
-    void setUp() throws LibreTranslateException {
-        mocks = MockitoAnnotations.openMocks(this);
-
-        config = LibreTranslateConfig.builder()
-                .apiUrl("https://translate.fedilab.app/translate")
-                .apiKey("test-api-key")
-                .enableCache(true)
-                .cacheTtlMillis(3_600_000)
-                .maxRequestsPerSecond(10)
-                .enableRetry(true)
-                .maxRetries(3)
-                .rateLimitCooldown(5000)
-                .connectionTimeout(5000)
-                .socketTimeout(10000)
-                .closedThreadAuto(true)
-                .build();
-
-        // Mock LanguageRegistry to support specific languages including "auto"
-        when(languageRegistry.isSupported(any(String.class))).thenAnswer(invocation -> {
-            String code = invocation.getArgument(0, String.class);
-            if (code == null) return false;
-            return switch (code.toLowerCase()) {
-                case "es", "en", "pt", "auto" -> true;
-                default -> false;
-            };
-        });
-
-        // Initialize plugin with mocked client
-        plugin = new LibreTranslatePlugin(config, languageRegistry) {
-            @Override
-            public LibreTranslateClient getClient() {
-                return libreTranslateClient;
-            }
-        };
+    @Test
+    void translatesATextWithAnExplicitSourceLanguage() throws LibreTranslateException {
+        assertEquals("<Hello>", plugin.translateText("Hello", "es", "en"));
+        assertEquals(new TranslationRequest(List.of("Hello"), "es", "en"), client.lastRequest());
     }
 
-    @AfterEach
-    void tearDown() throws Exception {
-        if (plugin != null && !config.isClosedThreadAuto()) {
-            plugin.shutdown();
+    @Test
+    void detectsTheSourceLanguageWhenNoneIsGiven() throws LibreTranslateException {
+        plugin.translateText("Hello", "es");
+        plugin.translate("Hello", "fr");
+
+        assertEquals(List.of("auto", "auto"), client.requests.stream().map(TranslationRequest::sourceLang).toList());
+    }
+
+    @Test
+    void acceptsLanguageCodesInAnyCaseAndSendsTheCanonicalCode() throws LibreTranslateException {
+        plugin.translateText("Hello", "PT-br", "EN");
+
+        assertEquals("pt-BR", client.lastRequest().targetLang());
+        assertEquals("en", client.lastRequest().sourceLang());
+    }
+
+    @Test
+    void translatesABatchInOrder() throws LibreTranslateException {
+        assertEquals(List.of("<Hello>", "<World>"), plugin.translateBatch(List.of("Hello", "World"), "es", "en"));
+        assertEquals(1, client.requests.size());
+    }
+
+    @Test
+    void translatesAsynchronously() throws LibreTranslateException {
+        assertEquals("<Hello>", plugin.translateTextAsync("Hello", "es").join());
+        assertEquals("<Hello>", plugin.translateTextAsync("Hello", "es", "en").join());
+        assertEquals(List.of("<a>", "<b>"), plugin.translateBatchAsync(List.of("a", "b"), "es", "en").join());
+    }
+
+    @Test
+    void rejectsAnUnsupportedTargetLanguage() {
+        LibreTranslateException failure = assertThrows(LibreTranslateException.class,
+                () -> plugin.translateText("Hello", "xx"));
+
+        assertEquals("Unsupported target language: xx", failure.getMessage());
+        assertTrue(client.requests.isEmpty());
+    }
+
+    @Test
+    void rejectsAutoAsTargetLanguage() {
+        assertThrows(LibreTranslateException.class, () -> plugin.translateText("Hello", "auto"));
+    }
+
+    @Test
+    void rejectsAnUnsupportedSourceLanguage() {
+        LibreTranslateException failure = assertThrows(LibreTranslateException.class,
+                () -> plugin.translateTextAsync("Hello", "es", "xx"));
+
+        assertEquals("Unsupported source language: xx", failure.getMessage());
+        assertTrue(client.requests.isEmpty());
+    }
+
+    @Test
+    void acceptsALanguageAddedToTheRegistry() throws LibreTranslateException {
+        plugin.getLanguageRegistry().addLanguage("xx");
+
+        assertEquals("<Hello>", plugin.translateText("Hello", "xx"));
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = "   ")
+    void rejectsABlankText(String text) {
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> plugin.translateText(text, "es"));
+
+        assertEquals("Text to translate must not be null or empty", failure.getMessage());
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    void rejectsABlankTargetLanguage(String targetLang) {
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> plugin.translateText("Hello", targetLang));
+
+        assertEquals("Target language must not be null or empty", failure.getMessage());
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    void rejectsAnEmptyBatch(List<String> texts) {
+        assertThrows(IllegalArgumentException.class, () -> plugin.translateBatch(texts, "es", "en"));
+    }
+
+    @Test
+    void rejectsABatchWithABlankText() {
+        List<String> texts = List.of("Hello", " ");
+
+        assertThrows(IllegalArgumentException.class, () -> plugin.translateBatch(texts, "es", "en"));
+    }
+
+    @Test
+    void rejectsABatchLargerThanTheMaximum() {
+        List<String> texts = Collections.nCopies(LibreTranslatePlugin.MAX_BATCH_SIZE + 1, "Hello");
+
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> plugin.translateBatch(texts, "es", "en"));
+
+        assertEquals("Batch size exceeds maximum of 50", failure.getMessage());
+    }
+
+    @Test
+    void failsWhenTheClientReturnsTheWrongNumberOfTranslations() {
+        client.responder = request -> new TranslationResponse(List.of());
+
+        LibreTranslateException failure = assertThrows(LibreTranslateException.class,
+                () -> plugin.translateText("Hello", "es"));
+        assertEquals("Invalid translation count: expected 1, got 0", failure.getMessage());
+
+        CompletableFuture<List<String>> future = startAsyncBatch();
+        CompletionException asyncFailure = assertThrows(CompletionException.class, future::join);
+        assertInstanceOf(LibreTranslateException.class, asyncFailure.getCause());
+    }
+
+    private CompletableFuture<List<String>> startAsyncBatch() {
+        try {
+            return plugin.translateBatchAsync(List.of("Hello"), "es", "en");
+        } catch (LibreTranslateException e) {
+            throw new AssertionError(e);
         }
-        if (mocks != null) {
-            mocks.close();
+    }
+
+    @Test
+    void closesItsClient() {
+        plugin.shutdown();
+
+        assertTrue(client.closed);
+    }
+
+    @Test
+    void exposesNoCacheOrStatisticsForACustomClient() {
+        assertSame(client, plugin.getClient());
+        assertTrue(plugin.getAllCache().isEmpty());
+        assertNull(plugin.getMonitoringStats());
+        plugin.clearCache();
+    }
+
+    @Test
+    void translatesAgainstARealHttpEndpointAndManagesTheCache() throws LibreTranslateException {
+        try (StubLibreTranslateServer server = new StubLibreTranslateServer();
+             LibreTranslatePlugin httpPlugin = new LibreTranslatePlugin(LibreTranslateConfig.builder()
+                     .apiUrl(server.baseUrl() + "/translate")
+                     .enableCache(true)
+                     .build())) {
+
+            assertEquals("[es] Hello", httpPlugin.translateText("Hello", "es", "en"));
+            assertEquals("[es] Hello", httpPlugin.translateText("Hello", "es", "en"));
+
+            assertEquals(1, server.translateRequestCount());
+            assertEquals(1, httpPlugin.getAllCache().size());
+            assertNotNull(httpPlugin.getMonitoringStats());
+
+            httpPlugin.clearCache();
+            assertTrue(httpPlugin.getAllCache().isEmpty());
         }
     }
 
     @Test
-    void shouldThrowExceptionForUnsupportedTargetLanguage() {
-        LibreTranslateException exception = assertThrows(
-                LibreTranslateException.class,
-                () -> plugin.translateText("Hello", "xx"),
-                "Expected LibreTranslateException for unsupported target language"
-        );
-        assertEquals("Unsupported target language: xx", exception.getMessage(),
-                "Exception message should indicate unsupported target language");
-        verify(languageRegistry).isSupported("xx");
-        verifyNoInteractions(libreTranslateClient);
+    void createsAPluginFromAUrlWithOrWithoutAnApiKey() throws LibreTranslateException {
+        try (StubLibreTranslateServer server = new StubLibreTranslateServer();
+             LibreTranslatePlugin anonymous = new LibreTranslatePlugin(server.baseUrl(), null);
+             LibreTranslatePlugin authenticated = new LibreTranslatePlugin(server.baseUrl(), "secret-key")) {
+
+            anonymous.translateText("Hello", "es");
+            authenticated.translateText("Hello", "es");
+
+            assertTrue(server.translateRequests().getFirst().path("api_key").isMissingNode());
+            assertEquals("secret-key", server.translateRequests().getLast().path("api_key").asText());
+        }
     }
 
-    @Test
-    void shouldThrowExceptionForUnsupportedSourceLanguage() {
-        LibreTranslateException exception = assertThrows(
-                LibreTranslateException.class,
-                () -> plugin.translateText("Hello", "es", "xx"),
-                "Expected LibreTranslateException for unsupported source language"
-        );
-        assertEquals("Unsupported source language: xx", exception.getMessage(),
-                "Exception message should indicate unsupported source language");
-        verify(languageRegistry).isSupported("es");
-        verify(languageRegistry).isSupported("xx");
-        verifyNoInteractions(libreTranslateClient);
+    /**
+     * A client that wraps every text in angle brackets and remembers the requests it received.
+     */
+    private static final class FakeClient implements LibreTranslateClient {
+
+        private final List<TranslationRequest> requests = new ArrayList<>();
+        private Function<TranslationRequest, TranslationResponse> responder = request -> new TranslationResponse(
+                request.texts().stream().map(text -> new Translation("<" + text + ">", null)).toList());
+        private boolean closed;
+
+        @Override
+        public TranslationResponse translate(TranslationRequest request) {
+            requests.add(request);
+            return responder.apply(request);
+        }
+
+        @Override
+        public CompletableFuture<TranslationResponse> translateAsync(TranslationRequest request) {
+            return CompletableFuture.completedFuture(translate(request));
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+        }
+
+        private TranslationRequest lastRequest() {
+            return requests.getLast();
+        }
     }
-
-
-    @Test
-    void shouldThrowExceptionForBatchExceedingMaxSize() {
-        List<String> texts = Collections.nCopies(51, "Hello");
-
-        IllegalArgumentException exception = assertThrows(
-                IllegalArgumentException.class,
-                () -> plugin.translateBatch(texts, "es", "en"),
-                "Expected IllegalArgumentException for batch size exceeding max"
-        );
-        assertEquals("Batch size exceeds maximum of 50", exception.getMessage(),
-                "Exception message should indicate max batch size exceeded");
-        verifyNoInteractions(libreTranslateClient);
-    }
-
-
-    @Test
-    void shouldReturnEmptyCacheWhenCachingDisabled() {
-        LibreTranslateConfig noCacheConfig = LibreTranslateConfig.builder()
-                .apiUrl("https://test.translate.api/translate")
-                .apiKey("test-api-key")
-                .enableCache(false)
-                .build();
-        LibreTranslatePlugin pluginNoCache = new LibreTranslatePlugin(noCacheConfig, languageRegistry);
-        List<TranslationCache.CacheEntry> cache = pluginNoCache.getAllCache();
-        assertTrue(cache.isEmpty(), "Cache should be empty when caching is disabled");
-    }
-
-    @Test
-    void shouldClearCacheWithoutException() {
-        assertDoesNotThrow(() -> plugin.clearCache(), "Clear cache should not throw exception");
-    }
-
-    @Test
-    void shouldHandleNullTextInput() {
-        IllegalArgumentException exception = assertThrows(
-                IllegalArgumentException.class,
-                () -> plugin.translateText(null, "es"),
-                "Should throw IllegalArgumentException for null text"
-        );
-        assertEquals("Text to translate must not be null or empty", exception.getMessage(),
-                "Exception message should indicate invalid text input");
-        verifyNoInteractions(libreTranslateClient);
-    }
-
-    @Test
-    void shouldHandleEmptyTextInput() {
-        IllegalArgumentException exception = assertThrows(
-                IllegalArgumentException.class,
-                () -> plugin.translateText("", "es"),
-                "Should throw IllegalArgumentException for empty text"
-        );
-        assertEquals("Text to translate must not be null or empty", exception.getMessage(),
-                "Exception message should indicate invalid text input");
-        verifyNoInteractions(libreTranslateClient);
-    }
-
-    @Test
-    void shouldHandleNullTargetLanguage() {
-        IllegalArgumentException exception = assertThrows(
-                IllegalArgumentException.class,
-                () -> plugin.translateText("Hello", null),
-                "Should throw IllegalArgumentException for null target language"
-        );
-        assertEquals("Target language must not be null or empty", exception.getMessage(),
-                "Exception message should indicate invalid target language");
-        verifyNoInteractions(libreTranslateClient);
-    }
-
-    @Test
-    void shouldHandleClientIOExceptionDuringShutdown() throws IOException {
-        LibreTranslatePlugin realPlugin = new LibreTranslatePlugin(config, languageRegistry);
-        LibreTranslateClientImpl clientImpl = (LibreTranslateClientImpl) realPlugin.getClient();
-        LibreTranslateClient clientSpy = spy(clientImpl);
-
-        doThrow(new IOException("Shutdown failed")).when(clientSpy).close();
-
-        LibreTranslatePlugin pluginWithSpy = new LibreTranslatePlugin(config, languageRegistry) {
-            @Override
-            public LibreTranslateClient getClient() {
-                return clientSpy;
-            }
-        };
-
-        assertDoesNotThrow(pluginWithSpy::shutdown, "Shutdown should handle IOException gracefully");
-    }
-
-
 }

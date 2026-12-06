@@ -3,108 +3,131 @@ package com.java.vidigal.code.client;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Clock;
 import java.time.Duration;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.Objects;
 
 /**
- * A thread-safe circuit breaker to prevent cascading failures in distributed systems.
+ * A thread-safe circuit breaker that stops calling an unhealthy service.
  * <p>
- * The circuit breaker operates in three states: {@link State#CLOSED}, {@link State#OPEN}, and
- * {@link State#HALF_OPEN}. In {@code CLOSED}, requests are allowed. After reaching the failure
- * threshold, it transitions to {@code OPEN}, rejecting requests. After a reset timeout, it moves
- * to {@code HALF_OPEN}, allowing a single test request. A successful test resets to {@code CLOSED},
- * while a failure reopens the circuit.
+ * The breaker starts {@link State#CLOSED}. After {@code failureThreshold} consecutive failures it
+ * becomes {@link State#OPEN} and rejects calls. Once the reset timeout has elapsed it becomes
+ * {@link State#HALF_OPEN} and lets a single probe call through: a success closes the circuit, a
+ * failure opens it again.
  * </p>
- *
- * @author Vidigal
+ * <p>
+ * Every call allowed by {@link #tryAcquirePermission()} must be followed by exactly one of
+ * {@link #recordSuccess()} or {@link #recordFailure()}.
+ * </p>
  */
 public class CircuitBreaker {
 
     private static final Logger logger = LoggerFactory.getLogger(CircuitBreaker.class);
+
     private final int failureThreshold;
-    private final Duration resetTimeout;
-    private final AtomicLong failureCount = new AtomicLong();
-    private volatile State state = State.CLOSED;
-    private volatile long lastFailureTime;
+    private final long resetTimeoutMillis;
+    private final Clock clock;
+
+    private State state = State.CLOSED;
+    private int consecutiveFailures;
+    private long openedAtMillis;
+    private boolean probeInFlight;
+
     /**
-     * Creates a circuit breaker with the specified failure threshold and reset timeout.
-     *
-     * @param threshold the number of consecutive failures to trigger {@code OPEN} state, must be positive
-     * @param timeout   the duration to wait in {@code OPEN} before transitioning to {@code HALF_OPEN}, must be non-negative
-     * @throws IllegalArgumentException if threshold is not positive or timeout is null/negative
+     * @param failureThreshold the number of consecutive failures that opens the circuit, must be positive
+     * @param resetTimeout     how long the circuit stays open before a probe is allowed, must not be negative
+     * @throws IllegalArgumentException if any parameter is invalid
      */
-    public CircuitBreaker(int threshold, Duration timeout) {
-        if (threshold <= 0) {
+    public CircuitBreaker(int failureThreshold, Duration resetTimeout) {
+        this(failureThreshold, resetTimeout, Clock.systemUTC());
+    }
+
+    /**
+     * @param failureThreshold the number of consecutive failures that opens the circuit, must be positive
+     * @param resetTimeout     how long the circuit stays open before a probe is allowed, must not be negative
+     * @param clock            the time source
+     * @throws IllegalArgumentException if any parameter is invalid
+     */
+    public CircuitBreaker(int failureThreshold, Duration resetTimeout, Clock clock) {
+        if (failureThreshold <= 0) {
             throw new IllegalArgumentException("Failure threshold must be positive");
         }
-        if (timeout == null || timeout.isNegative()) {
+        if (resetTimeout == null || resetTimeout.isNegative()) {
             throw new IllegalArgumentException("Reset timeout must not be null or negative");
         }
-        this.failureThreshold = threshold;
-        this.resetTimeout = timeout;
+        this.failureThreshold = failureThreshold;
+        this.resetTimeoutMillis = resetTimeout.toMillis();
+        this.clock = Objects.requireNonNull(clock, "clock");
     }
 
     /**
-     * Checks if the circuit breaker is in the {@code OPEN} state.
-     * <p>
-     * If in {@code OPEN} and the reset timeout has elapsed, transitions to {@code HALF_OPEN}.
-     * </p>
+     * Asks whether a call may be made now.
      *
-     * @return true if the circuit breaker is {@code OPEN}, false otherwise
+     * @return {@code true} if the call is allowed
      */
-    public boolean isOpen() {
-        if (state == State.OPEN && System.currentTimeMillis() - lastFailureTime > resetTimeout.toMillis()) {
+    public synchronized boolean tryAcquirePermission() {
+        if (state == State.OPEN && clock.millis() - openedAtMillis >= resetTimeoutMillis) {
             state = State.HALF_OPEN;
-            logger.info("Circuit breaker transitioned to HALF_OPEN after timeout");
+            probeInFlight = false;
+            logger.info("Circuit breaker is half-open, allowing a probe request");
         }
-        return state == State.OPEN;
+        return switch (state) {
+            case CLOSED -> true;
+            case OPEN -> false;
+            case HALF_OPEN -> {
+                boolean allowed = !probeInFlight;
+                probeInFlight = true;
+                yield allowed;
+            }
+        };
     }
 
     /**
-     * Records a successful request.
-     * <p>
-     * If in {@code HALF_OPEN}, transitions to {@code CLOSED} and resets the failure count.
-     * No action is taken in other states.
-     * </p>
+     * Records a successful call: the failure count is reset and the circuit is closed.
      */
-    public void recordSuccess() {
-        if (state == State.HALF_OPEN) {
-            state = State.CLOSED;
-            failureCount.set(0);
-            logger.info("Circuit breaker transitioned to CLOSED after successful request");
+    public synchronized void recordSuccess() {
+        if (state != State.CLOSED) {
+            logger.info("Circuit breaker closed after a successful request");
         }
+        state = State.CLOSED;
+        consecutiveFailures = 0;
+        probeInFlight = false;
     }
 
     /**
-     * Records a failed request.
-     * <p>
-     * Increments the failure count and transitions to {@code OPEN} if the threshold is reached
-     * and the breaker is not already {@code OPEN}. Updates the last failure timestamp.
-     * </p>
+     * Records a failed call, opening the circuit when the threshold is reached or a probe fails.
      */
-    public void recordFailure() {
-        long failures = failureCount.incrementAndGet();
-        if (failures >= failureThreshold && state != State.OPEN) {
+    public synchronized void recordFailure() {
+        consecutiveFailures++;
+        if (state == State.HALF_OPEN || (state == State.CLOSED && consecutiveFailures >= failureThreshold)) {
             state = State.OPEN;
-            lastFailureTime = System.currentTimeMillis();
-            logger.warn("Circuit breaker opened after {} failures", failures);
+            openedAtMillis = clock.millis();
+            probeInFlight = false;
+            logger.warn("Circuit breaker opened after {} consecutive failures", consecutiveFailures);
         }
     }
 
     /**
-     * Enum representing the circuit breaker states.
+     * @return the current state, without triggering any transition
+     */
+    public synchronized State getState() {
+        return state;
+    }
+
+    /**
+     * The circuit breaker states.
      */
     public enum State {
         /**
-         * Allows all requests to pass through.
+         * Calls are allowed.
          */
         CLOSED,
         /**
-         * Rejects all requests.
+         * Calls are rejected.
          */
         OPEN,
         /**
-         * Allows a single test request to probe system health.
+         * A single probe call is allowed to test whether the service recovered.
          */
         HALF_OPEN
     }

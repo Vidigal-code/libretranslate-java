@@ -1,48 +1,11 @@
 package com.java.vidigal.code.request;
 
-import com.fasterxml.jackson.annotation.JsonCreator;
-import com.fasterxml.jackson.annotation.JsonProperty;
-
 /**
- * Represents a translation result from the LibreTranslate API.
+ * A single translated text.
+ *
+ * @param text                   the translated text
+ * @param detectedSourceLanguage the source language detected by the API, or {@code null} when the
+ *                               source language was given explicitly
  */
-public class Translation {
-
-    @JsonProperty("text")
-    private final String text;
-
-    @JsonProperty("detected_source_language")
-    private final String detectedSourceLanguage;
-
-    public Translation() {
-        this.text = null;
-        this.detectedSourceLanguage = null;
-    }
-
-    @JsonCreator
-    public Translation(
-            @JsonProperty("text") String text,
-            @JsonProperty("detected_source_language") String detectedSourceLanguage
-    ) {
-        this.text = text;
-        this.detectedSourceLanguage = detectedSourceLanguage;
-    }
-
-    /**
-     * Gets the translated text.
-     *
-     * @return The translated text.
-     */
-    public String getText() {
-        return text;
-    }
-
-    /**
-     * Gets the detected source language.
-     *
-     * @return The detected source language, or null if not provided.
-     */
-    public String getDetectedSourceLanguage() {
-        return detectedSourceLanguage;
-    }
+public record Translation(String text, String detectedSourceLanguage) {
 }

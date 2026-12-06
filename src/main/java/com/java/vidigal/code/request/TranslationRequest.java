@@ -1,53 +1,39 @@
 package com.java.vidigal.code.request;
 
-import com.fasterxml.jackson.annotation.JsonProperty;
+import com.java.vidigal.code.language.Language;
 
 import java.util.List;
+import java.util.Objects;
 
 /**
- * Represents a translation request to the LibreTranslate API.
+ * An immutable request to translate one or more texts.
+ * <p>
+ * Requests are value objects: two requests with the same texts and languages are equal, which
+ * makes them safe to use as cache keys.
+ * </p>
+ *
+ * @param texts      the texts to translate, at least one
+ * @param targetLang the target language code as expected by the API (e.g. {@code "es"}, {@code "pt-BR"})
+ * @param sourceLang the source language code, or {@code "auto"} for automatic detection
  */
-public class TranslationRequest {
-
-    @JsonProperty("text")
-    private final List<String> text;
-
-    @JsonProperty("target_lang")
-    private final String targetLang;
-
-    @JsonProperty("source_lang")
-    private final String sourceLang;
-
-    public TranslationRequest(List<String> text, String targetLang, String sourceLang) {
-        this.text = text;
-        this.targetLang = targetLang;
-        this.sourceLang = sourceLang;
-    }
+public record TranslationRequest(List<String> texts, String targetLang, String sourceLang) {
 
     /**
-     * Gets the text segments to translate.
+     * Validates the request and normalizes a missing source language to {@code "auto"}.
      *
-     * @return The text segments.
+     * @throws IllegalArgumentException if no text is given, a text is {@code null} or the target language is blank
      */
-    public List<String> getTextSegments() {
-        return text;
-    }
-
-    /**
-     * Gets the target language code.
-     *
-     * @return The target language code.
-     */
-    public String getTargetLang() {
-        return targetLang;
-    }
-
-    /**
-     * Gets the source language code.
-     *
-     * @return The source language code, or null if not specified.
-     */
-    public String getSourceLang() {
-        return sourceLang;
+    public TranslationRequest {
+        if (texts == null || texts.isEmpty()) {
+            throw new IllegalArgumentException("At least one text is required");
+        }
+        if (texts.stream().anyMatch(Objects::isNull)) {
+            throw new IllegalArgumentException("Texts must not contain null elements");
+        }
+        if (targetLang == null || targetLang.isBlank()) {
+            throw new IllegalArgumentException("Target language cannot be null or empty");
+        }
+        texts = List.copyOf(texts);
+        sourceLang = sourceLang == null || sourceLang.isBlank() ? Language.AUTO.getCode() : sourceLang;
     }
 }
