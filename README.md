@@ -1,5 +1,8 @@
 # LibreTranslate API Java Library
 
+[![Maven Central](https://img.shields.io/maven-central/v/io.github.vidigal-code/libretranslate-java)](https://central.sonatype.com/artifact/io.github.vidigal-code/libretranslate-java)
+[![Release](https://github.com/Vidigal-code/libretranslate-java/actions/workflows/release.yml/badge.svg)](https://github.com/Vidigal-code/libretranslate-java/actions/workflows/release.yml)
+
 A resilient Java 21 client for the [LibreTranslate](https://libretranslate.com/) translation API: synchronous
 and asynchronous translations, batches, language validation, caching, rate limiting, retries with backoff,
 a circuit breaker and monitoring statistics.
@@ -28,7 +31,7 @@ configuration: add the SLF4J binding of your choice to see its logs.
 
 ## Installation
 
-The library is published on Maven Central.
+The library is published on Maven Central. Replace `2.0.1` with the latest version shown in the badge above.
 
 Maven:
 
@@ -200,12 +203,23 @@ To analyse the project with SonarQube:
 mvn verify sonar:sonar -Dsonar.host.url=http://localhost:9000 -Dsonar.token=$SONAR_TOKEN
 ```
 
-To build the signed bundle for Maven Central (requires a GPG key and Central Portal credentials in
-`~/.m2/settings.xml` under the server id `central`):
+## Releasing
 
-```bash
-mvn -Prelease clean deploy
-```
+Releases are automated. Every push to `main` that changes `src/` or `pom.xml` runs the
+[Release workflow](.github/workflows/release.yml), which tests the project, publishes it to Maven Central
+and creates the GitHub release with generated notes.
+
+The version is chosen automatically: the patch number of the latest release is incremented
+(`2.0.1` → `2.0.2`). To release a new minor or major version, set that version in `pom.xml`; it is used
+as long as it is ahead of the latest release.
+
+The workflow needs these repository secrets: `CENTRAL_TOKEN_USERNAME` and `CENTRAL_TOKEN_PASSWORD`
+(a Central Portal user token), `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE` (the key that signs the artifacts,
+whose public key must be on a public key server).
+
+To upload a bundle manually instead (requires a GPG key and the Central Portal token in
+`~/.m2/settings.xml` under the server id `central`), run `mvn -Prelease clean deploy` and approve it on
+the Central Portal.
 
 `LibreTranslateExample` (under `src/test`) is a runnable tour of the library against a real instance
 configured through `LIBRETRANSLATE_API_URL`.
